@@ -1,0 +1,72 @@
+name: Release Preflight (Baseline)
+
+on:
+  workflow_dispatch:
+    inputs:
+      trigger_settlement_fault:
+        description: "Set to '1' to intentionally trigger a settlement test failure"
+        required: false
+        default: "0"
+  push:
+    branches:
+      - main
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python (Check 1)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run environment and DB setup before group 1
+        shell: bash
+        run: |
+          STEP_START=$(date +%s)
+          echo "[TIMING] step_group1_setup_start"
+          chmod +x scripts/setup_env.sh
+          ./scripts/setup_env.sh
+          STEP_END=$(date +%s)
+          echo "[TIMING] step_group1_setup_end duration_sec=$((STEP_END - STEP_START))"
+
+      - name: Run Test Group 1 (Auth, Validation, Charges & Refunds)
+        shell: bash
+        run: |
+          STEP_START=$(date +%s)
+          echo "[TIMING] step_group1_pytest_start"
+          pytest -v tests/test_auth_and_validation.py tests/test_charges_and_refunds.py
+          STEP_END=$(date +%s)
+          echo "[TIMING] step_group1_pytest_end duration_sec=$((STEP_END - STEP_START))"
+
+      - name: Re-run environment and DB setup before group 2
+        shell: bash
+        run: |
+          STEP_START=$(date +%s)
+          echo "[TIMING] step_group2_setup_start"
+          ./scripts/setup_env.sh
+          STEP_END=$(date +%s)
+          echo "[TIMING] step_group2_setup_end duration_sec=$((STEP_END - STEP_START))"
+
+      - name: Run Test Group 2 (Settlement & Webhooks)
+        env:
+          TRIGGER_SETTLEMENT_FAULT: ${{ github.event.inputs.trigger_settlement_fault || '0' }}
+        shell: bash
+        run: |
+          STEP_START=$(date +%s)
+          echo "[TIMING] step_group2_pytest_start"
+          pytest -v tests/test_settlement_and_webhooks.py
+          STEP_END=$(date +%s)
+          echo "[TIMING] step_group2_pytest_end duration_sec=$((STEP_END - STEP_START))"
+
+      - name: Final DB initialization check
+        shell: bash
+        run: |
+          STEP_START=$(date +%s)
+          echo "[TIMING] step_final_db_check_start"
+          python3 scripts/setup_db.py --db-path /tmp/legacy_payments_final_check.db
+          STEP_END=$(date +%s)
+          echo "[TIMING] step_final_db_check_end duration_sec=$((STEP_END - STEP_START))"

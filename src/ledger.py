@@ -21,7 +21,15 @@ class LedgerTiming:
     operation: str
     elapsed_ms: float
 
-
+@dataclass
+class LedgerEntry:
+    entry_id: Optional[int]
+    account_id: str
+    intent_id: Optional[str]
+    entry_type: str
+    amount_cents: int
+    currency: str
+    
 class PaymentLedger:
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)

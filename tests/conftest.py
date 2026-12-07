@@ -1,29 +1,37 @@
-"""Pytest fixtures with measurable DB and test setup durations."""
-
 from __future__ import annotations
 
-import time
+import os
+from pathlib import Path
 import pytest
 
 from src.ledger import PaymentLedger
-from src.payments_service import PaymentService
+from src.payments_service import PaymentsService
 
 
-@pytest.fixture()
-def initialized_ledger(tmp_path) -> PaymentLedger:
-    setup_start = time.perf_counter()
-    db_file = tmp_path / "test_payments.db"
-    ledger = PaymentLedger(db_path=str(db_file))
-    ledger.initialize_schema()
-    elapsed = time.perf_counter() - setup_start
-    print(f"[TIMING] fixture_db_setup duration_sec={elapsed:.4f} test_db={db_file}", flush=True)
-    yield ledger
-    teardown_start = time.perf_counter()
-    ledger.close()
-    teardown_elapsed = time.perf_counter() - teardown_start
-    print(f"[TIMING] fixture_db_teardown duration_sec={teardown_elapsed:.4f}", flush=True)
+@pytest.fixture
+def ledger_and_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    shared_db = os.getenv("LEDGER_DB_PATH")
+    if shared_db:
+        db_path = Path(shared_db)
+        ledger = PaymentLedger(db_path)
+        ledger.init_schema()
+        ledger.register_api_key("sk_test_valid_merchant", "merch_001", active=True)
+        ledger.register_api_key("sk_test_revoked_merchant", "merch_002", active=False)
+        ledger.create_account("acct_usd_01", "merch_001", "USD", "5000.00")
+        ledger.create_account("acct_eur_01", "merch_001", "EUR", "3000.00")
+        ledger.create_account("acct_ghs_01", "merch_001", "GHS", "25000.00")
+        ledger.seed_synthetic_ledger(num_accounts=60, intents_per_account=15)
+    else:
+        db_path = tmp_path / "test_ledger.db"
+        ledger = PaymentLedger(db_path)
+        ledger.init_schema()
+        ledger.register_api_key("sk_test_valid_merchant", "merch_001", active=True)
+        ledger.register_api_key("sk_test_revoked_merchant", "merch_002", active=False)
+        ledger.create_account("acct_usd_01", "merch_001", "USD", "5000.00")
+        ledger.create_account("acct_eur_01", "merch_001", "EUR", "3000.00")
+        ledger.create_account("acct_ghs_01", "merch_001", "GHS", "25000.00")
+        ledger.seed_synthetic_ledger(num_accounts=40, intents_per_account=12)
 
-
-@pytest.fixture()
-def payment_service(initialized_ledger: PaymentLedger) -> PaymentService:
-    return PaymentService(ledger=initialized_ledger, api_key="sk_test_synthetic_brownfield_key")
+    monkeypatch.setenv("LEDGER_DB_PATH", str(db_path))
+    service = PaymentsService(ledger)
+    return ledger, service

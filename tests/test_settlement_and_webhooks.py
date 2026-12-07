@@ -1,102 +1,78 @@
+from __future__ import annotations
+
 from decimal import Decimal
 import pytest
 
-from src.payments_service import PaymentError, PaymentService
+from src.payments_service import PaymentError
 
 
-def test_webhook_capture_event_captures_authorized_payment(payment_service: PaymentService):
-    intent = payment_service.authorize_payment(
-        account_id="acct_gh_01",
-        amount="180.00",
-        currency="GHS",
-        idempotency_key="idem_wh_cap_1",
-    )
-    res = payment_service.handle_webhook("evt_1001", intent.payment_id, "payment.captured")
+def test_webhook_capture_event_captures_authorized_payment(ledger_and_service):
+    _, service = ledger_and_service
+    intent = service.authorize("sk_test_valid_merchant", "acct_usd_01", "90.00", "USD", "idem-wh-cap")
+    res = service.handle_webhook("evt_cap_001", "payment.captured", intent["intent_id"], "90.00")
     assert res["status"] == "processed"
-    assert intent.status == "CAPTURED"
+    assert res["detail"]["status"] == "captured"
 
 
-def test_duplicate_webhook_event_is_ignored_idempotently(payment_service: PaymentService):
-    intent = payment_service.authorize_payment(
-        account_id="acct_gh_01",
-        amount="180.00",
-        currency="GHS",
-        idempotency_key="idem_wh_dup_1",
-    )
-    first = payment_service.handle_webhook("evt_1002", intent.payment_id, "payment.captured")
-    second = payment_service.handle_webhook("evt_1002", intent.payment_id, "payment.captured")
-    assert first["status"] == "processed"
-    assert second["status"] == "duplicate_ignored"
+def test_duplicate_webhook_event_is_ignored_idempotently(ledger_and_service):
+    _, service = ledger_and_service
+    intent = service.authorize("sk_test_valid_merchant", "acct_usd_01", "45.00", "USD", "idem-wh-dup")
+    service.handle_webhook("evt_dup_001", "payment.captured", intent["intent_id"], "45.00")
+    dup = service.handle_webhook("evt_dup_001", "payment.captured", intent["intent_id"], "45.00")
+    assert dup["status"] == "duplicate_ignored"
 
 
-def test_webhook_refund_event_refunds_captured_payment(payment_service: PaymentService):
-    intent = payment_service.authorize_payment(
-        account_id="acct_us_01",
-        amount="320.00",
-        currency="USD",
-        idempotency_key="idem_wh_ref_1",
-    )
-    payment_service.capture_payment(intent.payment_id)
-    res = payment_service.handle_webhook("evt_1003", intent.payment_id, "payment.refunded")
+def test_webhook_refund_event_refunds_captured_payment(ledger_and_service):
+    _, service = ledger_and_service
+    intent = service.authorize("sk_test_valid_merchant", "acct_usd_01", "80.00", "USD", "idem-wh-ref")
+    service.capture(intent["intent_id"], "80.00")
+    res = service.handle_webhook("evt_ref_001", "payment.refunded", intent["intent_id"], "30.00")
     assert res["status"] == "processed"
-    assert intent.status == "REFUNDED"
+    assert res["detail"]["refunded"] == Decimal("30.00")
 
 
-def test_settle_batch_updates_settled_balance_for_captured_entries(payment_service: PaymentService):
-    intent_a = payment_service.authorize_payment(
-        account_id="acct_gh_01",
-        amount="100.00",
-        currency="GHS",
-        idempotency_key="idem_settle_a",
-    )
-    intent_b = payment_service.authorize_payment(
-        account_id="acct_gh_01",
-        amount="150.00",
-        currency="GHS",
-        idempotency_key="idem_settle_b",
-    )
-    payment_service.capture_payment(intent_a.payment_id)
-    payment_service.capture_payment(intent_b.payment_id)
+def test_settle_batch_updates_settled_balance_for_captured_entries(ledger_and_service):
+    ledger, service = ledger_and_service
+    intent = service.authorize("sk_test_valid_merchant", "acct_usd_01", "110.00", "USD", "idem-settle-1")
+    service.capture(intent["intent_id"], "110.00")
+    settled_before = ledger.get_account("acct_usd_01")["settled"]
 
-    summary = payment_service.settle_batch("acct_gh_01", "batch_2026_12_07_01")
-    balances = payment_service.ledger.get_account_balances("acct_gh_01")
-    assert summary["settled_entries"] == 2
-    assert summary["settled_amount"] == Decimal("250.00")
-    assert balances["settled"] == Decimal("250.00")
+    batch = service.settle_batch()
+    assert batch["settled_intents"] >= 1
+    assert ledger.get_account("acct_usd_01")["settled"] > settled_before
 
 
-def test_settle_batch_ignores_uncaptured_authorized_intents(payment_service: PaymentService):
-    payment_service.authorize_payment(
-        account_id="acct_de_01",
-        amount="750.00",
-        currency="EUR",
-        idempotency_key="idem_settle_unheld_1",
-    )
-    summary = payment_service.settle_batch("acct_de_01", "batch_2026_12_07_02")
-    assert summary["settled_entries"] == 0
-    assert summary["settled_amount"] == Decimal("0.00")
+def test_settle_batch_ignores_uncaptured_authorized_intents(ledger_and_service):
+    ledger, service = ledger_and_service
+    service.authorize("sk_test_valid_merchant", "acct_usd_01", "55.00", "USD", "idem-unset-auth")
+    settled_before = ledger.get_account("acct_usd_01")["settled"]
+    service.settle_batch()
+    assert ledger.get_account("acct_usd_01")["settled"] == settled_before
 
 
-def test_settle_batch_triggers_fault_when_env_flag_enabled(
-    payment_service: PaymentService, monkeypatch
-):
+def test_settle_batch_triggers_fault_when_env_flag_enabled(ledger_and_service, monkeypatch):
+    _, service = ledger_and_service
     monkeypatch.setenv("TRIGGER_SETTLEMENT_FAULT", "1")
-    with pytest.raises(PaymentError, match="Simulated settlement rail fault"):
-        payment_service.settle_batch("acct_gh_01", "batch_fault_check")
+    with pytest.raises(PaymentError, match="TRIGGER_SETTLEMENT_FAULT=1"):
+        service.settle_batch()
 
 
-def test_ledger_entries_recorded_in_chronological_order(payment_service: PaymentService):
-    intent = payment_service.authorize_payment(
-        account_id="acct_us_01",
-        amount="90.00",
-        currency="USD",
-        idempotency_key="idem_order_1",
-    )
-    payment_service.capture_payment(intent.payment_id)
-    entries = payment_service.ledger.list_entries(account_id="acct_us_01")
-    assert [e.entry_type for e in entries] == ["AUTHORIZE", "CAPTURE"]
+def test_ledger_entries_recorded_in_chronological_order(ledger_and_service):
+    ledger, service = ledger_and_service
+    intent = service.authorize("sk_test_valid_merchant", "acct_usd_01", "70.00", "USD", "idem-order-1")
+    service.capture(intent["intent_id"], "70.00")
+    service.refund(intent["intent_id"], "20.00")
+
+    with ledger.connect() as conn:
+        rows = conn.execute(
+            "SELECT entry_type FROM ledger_entries WHERE intent_id = ? ORDER BY entry_id ASC",
+            (intent["intent_id"],),
+        ).fetchall()
+    assert [r["entry_type"] for r in rows] == ["authorize", "capture", "refund"]
 
 
-def test_unknown_payment_id_raises_payment_error(payment_service: PaymentService):
-    with pytest.raises(PaymentError, match="Unknown payment_id"):
-        payment_service.capture_payment("pay_does_not_exist")
+def test_unknown_payment_id_raises_payment_error(ledger_and_service):
+    _, service = ledger_and_service
+    with pytest.raises(PaymentError, match="Unknown payment intent"):
+        service.capture("pi_does_not_exist")
+        

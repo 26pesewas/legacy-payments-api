@@ -1,40 +1,43 @@
-"""Standalone database initialization and seeding script with duration logging."""
-
 from __future__ import annotations
 
-import argparse
-from pathlib import Path
+import os
 import sys
 import time
+from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
-from src.ledger import PaymentLedger  # noqa: E402
+from src.ledger import PaymentLedger
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Initialize synthetic payment ledger DB.")
-    parser.add_argument(
-        "--db-path",
-        default="/tmp/legacy_payments_preflight.db",
-        help="Path to SQLite database file.",
-    )
-    args = parser.parse_args()
-
     start = time.perf_counter()
-    print(f"[TIMING] db_setup_start db_path={args.db_path}", flush=True)
+    db_path = Path(os.getenv("LEDGER_DB_PATH", ROOT_DIR / "data" / "payments_ledger.db"))
+    num_accounts = int(os.getenv("SYNTH_ACCOUNTS", "120"))
+    intents_per_account = int(os.getenv("SYNTH_INTENTS_PER_ACCOUNT", "25"))
 
-    ledger = PaymentLedger(db_path=args.db_path)
-    try:
-        ledger.initialize_schema()
-    finally:
-        ledger.close()
+    ledger = PaymentLedger(db_path)
+    ledger.init_schema()
+    ledger.register_api_key("sk_test_valid_merchant", "merch_001", active=True)
+    ledger.register_api_key("sk_test_revoked_merchant", "merch_002", active=False)
+    ledger.create_account("acct_usd_01", "merch_001", "USD", "5000.00")
+    ledger.create_account("acct_eur_01", "merch_001", "EUR", "3000.00")
+    ledger.create_account("acct_ghs_01", "merch_001", "GHS", "25000.00")
 
-    elapsed = time.perf_counter() - start
-    print(f"[TIMING] db_setup_end duration_sec={elapsed:.4f} db_path={args.db_path}", flush=True)
+    seeded = ledger.seed_synthetic_ledger(
+        num_accounts=num_accounts,
+        intents_per_account=intents_per_account,
+    )
+    summary = ledger.reconcile_ledger()
+
+    elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+    print(f"[TIMING] scripts.setup_db: {elapsed_ms}ms (db={db_path})")
+    print(f"[SEED] {seeded}")
+    print(f"[RECONCILE_CURRENCIES] {len(summary)}")
 
 
 if __name__ == "__main__":
     main()
+    

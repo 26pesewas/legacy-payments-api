@@ -1,246 +1,304 @@
-"""Synthetic payment authorization, capture, refund, webhook, and settlement logic."""
-
 from __future__ import annotations
 
-from dataclasses import dataclass
-from decimal import Decimal
 import os
-from typing import Optional
 import uuid
+from decimal import Decimal
+from typing import Optional
 
-from .ledger import LedgerEntry, PaymentLedger, quantize_amount
+from src.ledger import PaymentLedger, SUPPORTED_CURRENCIES, quantize_amount
 
 
 class PaymentError(Exception):
-    """Domain error raised for invalid payment operations."""
+    """Domain error for payment authorization, capture, refund, and settlement."""
 
 
-@dataclass
-class PaymentIntent:
-    payment_id: str
-    account_id: str
-    amount: Decimal
-    currency: str
-    status: str
-    idempotency_key: str
-    captured_amount: Decimal = Decimal("0.00")
-    refunded_amount: Decimal = Decimal("0.00")
-
-
-class PaymentService:
-    SUPPORTED_CURRENCIES = {"GHS", "EUR", "USD"}
-
-    def __init__(self, ledger: PaymentLedger, api_key: Optional[str] = None) -> None:
+class PaymentsService:
+    def __init__(self, ledger: PaymentLedger) -> None:
         self.ledger = ledger
-        self.api_key = api_key or "sk_test_synthetic_brownfield_key"
-        self._intents_by_key: dict[str, PaymentIntent] = {}
-        self._intents_by_id: dict[str, PaymentIntent] = {}
 
-    def authenticate(self, provided_key: Optional[str]) -> bool:
-        if not provided_key or not provided_key.startswith("sk_"):
-            return False
-        return provided_key == self.api_key
-
-    def authorize_payment(
+    def authorize(
         self,
+        api_key: Optional[str],
         account_id: str,
-        amount: Decimal | str | int,
+        amount: Decimal | str | int | float,
         currency: str,
         idempotency_key: str,
-        api_key: Optional[str] = None,
-    ) -> PaymentIntent:
-        if api_key is not None and not self.authenticate(api_key):
+    ) -> dict:
+        valid, _ = self.ledger.is_valid_api_key(api_key)
+        if not valid:
             raise PaymentError("Unauthorized API key")
+
         if not idempotency_key or not idempotency_key.strip():
             raise PaymentError("Idempotency key is required")
-        if idempotency_key in self._intents_by_key:
-            return self._intents_by_key[idempotency_key]
 
-        curr = currency.upper().strip()
-        if curr not in self.SUPPORTED_CURRENCIES:
+        if currency not in SUPPORTED_CURRENCIES:
             raise PaymentError(f"Unsupported currency: {currency}")
 
-        amt = quantize_amount(amount)
-        if amt <= Decimal("0.00"):
-            raise PaymentError("Amount must be greater than zero")
+        quantized = quantize_amount(amount)
+        if quantized <= Decimal("0.00"):
+            raise PaymentError("Amount must be positive")
 
-        acct = self.ledger.get_account_balances(account_id)
-        if acct["currency"] != curr:
-            raise PaymentError(f"Currency mismatch for {account_id}: expected {acct['currency']}, got {curr}")
+        amount_cents = int(quantized * 100)
 
-        avail = Decimal(str(acct["available"]))
-        held = Decimal(str(acct["held"]))
-        settled = Decimal(str(acct["settled"]))
-        if avail < amt:
-            raise PaymentError("Insufficient available funds")
+        with self.ledger.connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM payment_intents WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing is not None:
+                return {
+                    "intent_id": existing["intent_id"],
+                    "account_id": existing["account_id"],
+                    "currency": existing["currency"],
+                    "authorized": Decimal(existing["authorized_cents"]) / Decimal(100),
+                    "captured": Decimal(existing["captured_cents"]) / Decimal(100),
+                    "refunded": Decimal(existing["refunded_cents"]) / Decimal(100),
+                    "status": existing["status"],
+                }
 
-        cents_delta = int((amt * 100).to_integral_value())
-        new_avail_cents = int((avail * 100).to_integral_value()) - cents_delta
-        new_held_cents = int((held * 100).to_integral_value()) + cents_delta
-        settled_cents = int((settled * 100).to_integral_value())
+            account = conn.execute(
+                "SELECT * FROM accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if account is None:
+                raise PaymentError(f"Unknown account: {account_id}")
 
-        cur = self.ledger.conn.cursor()
-        cur.execute(
-            """
-            UPDATE accounts
-            SET available_cents = ?, held_cents = ?, settled_cents = ?
-            WHERE account_id = ?
-            """,
-            (new_avail_cents, new_held_cents, settled_cents, account_id),
-        )
-        self.ledger.conn.commit()
+            if account["currency"] != currency:
+                raise PaymentError(
+                    f"Currency mismatch: intent currency {currency} does not match account currency {account['currency']}"
+                )
 
-        payment_id = f"pay_{uuid.uuid4().hex[:12]}"
-        intent = PaymentIntent(
-            payment_id=payment_id,
-            account_id=account_id,
-            amount=amt,
-            currency=curr,
-            status="REQUIRES_CAPTURE",
-            idempotency_key=idempotency_key,
-        )
-        self.ledger.record_entry(
-            LedgerEntry(
-                entry_id=f"le_{uuid.uuid4().hex[:12]}",
-                account_id=account_id,
-                entry_type="AUTHORIZE",
-                amount=amt,
-                currency=curr,
-                reference_id=payment_id,
-                status="POSTED",
+            if account["available_cents"] < amount_cents:
+                raise PaymentError("Insufficient available funds")
+
+            intent_id = f"pi_{uuid.uuid4().hex[:12]}"
+            conn.execute(
+                """
+                UPDATE accounts
+                SET available_cents = available_cents - ?,
+                    held_cents = held_cents + ?
+                WHERE account_id = ?
+                """,
+                (amount_cents, amount_cents, account_id),
             )
-        )
-        self._intents_by_key[idempotency_key] = intent
-        self._intents_by_id[payment_id] = intent
-        return intent
-
-    def capture_payment(self, payment_id: str, amount: Optional[Decimal | str | int] = None) -> PaymentIntent:
-        intent = self._get_intent(payment_id)
-        if intent.status not in {"REQUIRES_CAPTURE", "CAPTURED"}:
-            raise PaymentError(f"Cannot capture payment in status {intent.status}")
-
-        remaining = quantize_amount(intent.amount - intent.captured_amount)
-        cap_amt = remaining if amount is None else quantize_amount(amount)
-        if cap_amt <= Decimal("0.00") or cap_amt > remaining:
-            raise PaymentError("Invalid capture amount")
-
-        acct = self.ledger.get_account_balances(intent.account_id)
-        held_cents = int((Decimal(str(acct["held"])) * 100).to_integral_value())
-        cap_cents = int((cap_amt * 100).to_integral_value())
-        if held_cents < cap_cents:
-            raise PaymentError("Insufficient held funds for capture")
-
-        cur = self.ledger.conn.cursor()
-        cur.execute(
-            "UPDATE accounts SET held_cents = ? WHERE account_id = ?",
-            (held_cents - cap_cents, intent.account_id),
-        )
-        self.ledger.conn.commit()
-
-        intent.captured_amount = quantize_amount(intent.captured_amount + cap_amt)
-        if intent.captured_amount == intent.amount:
-            intent.status = "CAPTURED"
-
-        self.ledger.record_entry(
-            LedgerEntry(
-                entry_id=f"le_{uuid.uuid4().hex[:12]}",
-                account_id=intent.account_id,
-                entry_type="CAPTURE",
-                amount=cap_amt,
-                currency=intent.currency,
-                reference_id=intent.payment_id,
-                status="POSTED",
+            conn.execute(
+                """
+                INSERT INTO payment_intents
+                    (intent_id, account_id, idempotency_key, currency, authorized_cents, status)
+                VALUES (?, ?, ?, ?, ?, 'authorized')
+                """,
+                (intent_id, account_id, idempotency_key, currency, amount_cents),
             )
-        )
-        return intent
-
-    def refund_payment(self, payment_id: str, amount: Optional[Decimal | str | int] = None) -> PaymentIntent:
-        intent = self._get_intent(payment_id)
-        if intent.status not in {"CAPTURED", "SETTLED", "REFUNDED"}:
-            raise PaymentError(f"Cannot refund payment in status {intent.status}")
-
-        refundable = quantize_amount(intent.captured_amount - intent.refunded_amount)
-        ref_amt = refundable if amount is None else quantize_amount(amount)
-        if ref_amt <= Decimal("0.00") or ref_amt > refundable:
-            raise PaymentError("Invalid refund amount")
-
-        acct = self.ledger.get_account_balances(intent.account_id)
-        avail_cents = int((Decimal(str(acct["available"])) * 100).to_integral_value())
-        ref_cents = int((ref_amt * 100).to_integral_value())
-
-        cur = self.ledger.conn.cursor()
-        cur.execute(
-            "UPDATE accounts SET available_cents = ? WHERE account_id = ?",
-            (avail_cents + ref_cents, intent.account_id),
-        )
-        self.ledger.conn.commit()
-
-        intent.refunded_amount = quantize_amount(intent.refunded_amount + ref_amt)
-        intent.status = "REFUNDED"
-
-        self.ledger.record_entry(
-            LedgerEntry(
-                entry_id=f"le_{uuid.uuid4().hex[:12]}",
-                account_id=intent.account_id,
-                entry_type="REFUND",
-                amount=ref_amt,
-                currency=intent.currency,
-                reference_id=intent.payment_id,
-                status="POSTED",
+            conn.execute(
+                """
+                INSERT INTO ledger_entries
+                    (account_id, intent_id, entry_type, amount_cents, currency)
+                VALUES (?, ?, 'authorize', ?, ?)
+                """,
+                (account_id, intent_id, amount_cents, currency),
             )
-        )
-        return intent
+            conn.commit()
 
-    def handle_webhook(self, event_id: str, payment_id: str, event_type: str) -> dict[str, str]:
-        is_new = self.ledger.mark_webhook_processed(event_id, payment_id, event_type)
-        if not is_new:
-            return {"status": "duplicate_ignored", "event_id": event_id}
-
-        intent = self._get_intent(payment_id)
-        if event_type == "payment.captured" and intent.status == "REQUIRES_CAPTURE":
-            self.capture_payment(payment_id)
-        elif event_type == "payment.refunded":
-            self.refund_payment(payment_id)
-        return {"status": "processed", "event_id": event_id}
-
-    def settle_batch(self, account_id: str, batch_id: str) -> dict[str, object]:
-        if os.environ.get("TRIGGER_SETTLEMENT_FAULT", "").strip() == "1":
-            raise PaymentError(f"Simulated settlement rail fault for batch={batch_id} account={account_id}")
-
-        intent_entries = [
-            e
-            for e in self.ledger.list_entries(account_id=account_id)
-            if e.entry_type == "CAPTURE" and e.status == "POSTED"
-        ]
-        settled_total = quantize_amount(sum((e.amount for e in intent_entries), Decimal("0.00")))
-        settled_cents = int((settled_total * 100).to_integral_value())
-
-        cur = self.ledger.conn.cursor()
-        cur.execute(
-            "UPDATE accounts SET settled_cents = ? WHERE account_id = ?",
-            (settled_cents, account_id),
-        )
-        self.ledger.conn.commit()
-
-        self.ledger.record_entry(
-            LedgerEntry(
-                entry_id=f"le_{uuid.uuid4().hex[:12]}",
-                account_id=account_id,
-                entry_type="SETTLE",
-                amount=settled_total,
-                currency=str(self.ledger.get_account_balances(account_id)["currency"]),
-                reference_id=batch_id,
-                status="SETTLED",
-            )
-        )
         return {
-            "batch_id": batch_id,
+            "intent_id": intent_id,
             "account_id": account_id,
-            "settled_entries": len(intent_entries),
-            "settled_amount": settled_total,
+            "currency": currency,
+            "authorized": quantized,
+            "captured": Decimal("0.00"),
+            "refunded": Decimal("0.00"),
+            "status": "authorized",
         }
 
-    def _get_intent(self, payment_id: str) -> PaymentIntent:
-        if payment_id not in self._intents_by_id:
-            raise PaymentError(f"Unknown payment_id: {payment_id}")
-        return self._intents_by_id[payment_id]
+    def capture(self, intent_id: str, amount: Optional[Decimal | str | int | float] = None) -> dict:
+        with self.ledger.connect() as conn:
+            intent = conn.execute(
+                "SELECT * FROM payment_intents WHERE intent_id = ?",
+                (intent_id,),
+            ).fetchone()
+            if intent is None:
+                raise PaymentError(f"Unknown payment intent: {intent_id}")
+
+            remaining_cents = intent["authorized_cents"] - intent["captured_cents"]
+            capture_cents = (
+                remaining_cents
+                if amount is None
+                else int(quantize_amount(amount) * 100)
+            )
+
+            if capture_cents <= 0 or capture_cents > remaining_cents:
+                raise PaymentError("Invalid or excessive capture amount")
+
+            new_captured = intent["captured_cents"] + capture_cents
+            new_status = "captured" if new_captured == intent["authorized_cents"] else "partially_captured"
+
+            conn.execute(
+                """
+                UPDATE accounts
+                SET held_cents = held_cents - ?
+                WHERE account_id = ?
+                """,
+                (capture_cents, intent["account_id"]),
+            )
+            conn.execute(
+                """
+                UPDATE payment_intents
+                SET captured_cents = ?, status = ?
+                WHERE intent_id = ?
+                """,
+                (new_captured, new_status, intent_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO ledger_entries
+                    (account_id, intent_id, entry_type, amount_cents, currency)
+                VALUES (?, ?, 'capture', ?, ?)
+                """,
+                (intent["account_id"], intent_id, capture_cents, intent["currency"]),
+            )
+            conn.commit()
+
+        return {
+            "intent_id": intent_id,
+            "captured": Decimal(new_captured) / Decimal(100),
+            "remaining_capturable": Decimal(intent["authorized_cents"] - new_captured) / Decimal(100),
+            "status": new_status,
+        }
+
+    def refund(self, intent_id: str, amount: Decimal | str | int | float) -> dict:
+        refund_cents = int(quantize_amount(amount) * 100)
+        if refund_cents <= 0:
+            raise PaymentError("Refund amount must be positive")
+
+        with self.ledger.connect() as conn:
+            intent = conn.execute(
+                "SELECT * FROM payment_intents WHERE intent_id = ?",
+                (intent_id,),
+            ).fetchone()
+            if intent is None:
+                raise PaymentError(f"Unknown payment intent: {intent_id}")
+
+            refundable_cents = intent["captured_cents"] - intent["refunded_cents"]
+            if refund_cents > refundable_cents:
+                raise PaymentError("Refund amount exceeds captured funds")
+
+            new_refunded = intent["refunded_cents"] + refund_cents
+            new_status = "refunded" if new_refunded == intent["captured_cents"] else "partially_refunded"
+
+            conn.execute(
+                """
+                UPDATE accounts
+                SET available_cents = available_cents + ?
+                WHERE account_id = ?
+                """,
+                (refund_cents, intent["account_id"]),
+            )
+            conn.execute(
+                """
+                UPDATE payment_intents
+                SET refunded_cents = ?, status = ?
+                WHERE intent_id = ?
+                """,
+                (new_refunded, new_status, intent_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO ledger_entries
+                    (account_id, intent_id, entry_type, amount_cents, currency)
+                VALUES (?, ?, 'refund', ?, ?)
+                """,
+                (intent["account_id"], intent_id, refund_cents, intent["currency"]),
+            )
+            conn.commit()
+
+        return {
+            "intent_id": intent_id,
+            "refunded": Decimal(new_refunded) / Decimal(100),
+            "status": new_status,
+        }
+
+    def handle_webhook(self, event_id: str, event_type: str, intent_id: str, amount: Decimal | str | int | float) -> dict:
+        amount_cents = int(quantize_amount(amount) * 100)
+        with self.ledger.connect() as conn:
+            existing = conn.execute(
+                "SELECT event_id FROM webhook_events WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+            if existing is not None:
+                return {"event_id": event_id, "status": "duplicate_ignored"}
+
+            conn.execute(
+                """
+                INSERT INTO webhook_events (event_id, event_type, intent_id, amount_cents)
+                VALUES (?, ?, ?, ?)
+                """,
+                (event_id, event_type, intent_id, amount_cents),
+            )
+            conn.commit()
+
+        if event_type == "payment.captured":
+            result = self.capture(intent_id, Decimal(amount_cents) / Decimal(100))
+            return {"event_id": event_id, "status": "processed", "detail": result}
+        if event_type == "payment.refunded":
+            result = self.refund(intent_id, Decimal(amount_cents) / Decimal(100))
+            return {"event_id": event_id, "status": "processed", "detail": result}
+
+        raise PaymentError(f"Unsupported webhook event type: {event_type}")
+
+    def settle_batch(self) -> dict:
+        if os.getenv("TRIGGER_SETTLEMENT_FAULT", "0") == "1":
+            raise PaymentError("Simulated settlement rail fault (TRIGGER_SETTLEMENT_FAULT=1)")
+
+        settled_count = 0
+        total_settled_cents = 0
+
+        with self.ledger.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT intent_id, account_id, currency, captured_cents, refunded_cents, settled_cents
+                FROM payment_intents
+                WHERE status IN ('captured', 'partially_refunded')
+                  AND captured_cents > refunded_cents + settled_cents
+                ORDER BY created_at ASC, intent_id ASC
+                """
+            ).fetchall()
+
+            for row in rows:
+                unsettleable_cents = row["captured_cents"] - row["refunded_cents"] - row["settled_cents"]
+                if unsettleable_cents <= 0:
+                    continue
+                new_settled = row["settled_cents"] + unsettleable_cents
+                new_status = "settled" if row["refunded_cents"] == 0 else "partially_refunded"
+                conn.execute(
+                    """
+                    UPDATE accounts
+                    SET settled_cents = settled_cents + ?
+                    WHERE account_id = ?
+                    """,
+                    (unsettleable_cents, row["account_id"]),
+                )
+                conn.execute(
+                    """
+                    UPDATE payment_intents
+                    SET settled_cents = ?, status = ?
+                    WHERE intent_id = ?
+                    """,
+                    (new_settled, new_status, row["intent_id"]),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO ledger_entries
+                        (account_id, intent_id, entry_type, amount_cents, currency)
+                    VALUES (?, ?, 'settle', ?, ?)
+                    """,
+                    (row["account_id"], row["intent_id"], unsettleable_cents, row["currency"]),
+                )
+                settled_count += 1
+                total_settled_cents += unsettleable_cents
+
+            conn.commit()
+
+        return {
+            "settled_intents": settled_count,
+            "total_settled": Decimal(total_settled_cents) / Decimal(100),
+        }
+    

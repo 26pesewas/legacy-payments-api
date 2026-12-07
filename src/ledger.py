@@ -21,6 +21,7 @@ class LedgerTiming:
     operation: str
     elapsed_ms: float
 
+
 @dataclass
 class LedgerEntry:
     entry_id: Optional[int]
@@ -29,7 +30,8 @@ class LedgerEntry:
     entry_type: str
     amount_cents: int
     currency: str
-    
+
+
 class PaymentLedger:
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -224,7 +226,6 @@ class PaymentLedger:
                     mode = item_idx % 4
 
                     if mode == 0:
-                        # Authorized & held
                         status = "authorized"
                         captured_cents = 0
                         refunded_cents = 0
@@ -233,6 +234,53 @@ class PaymentLedger:
                             "UPDATE accounts SET available_cents = available_cents - ?, held_cents = held_cents + ? WHERE account_id = ?",
                             (auth_cents, auth_cents, account_id),
                         )
+                    elif mode == 1:
+                        status = "captured"
+                        captured_cents = auth_cents
+                        refunded_cents = 0
+                        settled_cents = 0
+                    elif mode == 2:
+                        refund_cents = max(100, auth_cents // 3)
+                        captured_cents = auth_cents
+                        status = "partially_refunded"
+                        refunded_cents = refund_cents
+                        settled_cents = 0
+                        conn.execute(
+                            "UPDATE accounts SET available_cents = available_cents + ? WHERE account_id = ?",
+                            (refund_cents, account_id),
+                        )
+                    else:
+                        status = "settled"
+                        captured_cents = auth_cents
+                        refunded_cents = 0
+                        settled_cents = auth_cents
+                        conn.execute(
+                            "UPDATE accounts SET settled_cents = settled_cents + ? WHERE account_id = ?",
+                            (settled_cents, account_id),
+                        )
+
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO payment_intents
+                            (intent_id, account_id, idempotency_key, currency, authorized_cents,
+                             captured_cents, refunded_cents, settled_cents, status)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            intent_id,
+                            account_id,
+                            idempotency_key,
+                            currency,
+                            auth_cents,
+                            captured_cents,
+                            refunded_cents,
+                            settled_cents,
+                            status,
+                        ),
+                    )
+                    created_intents += 1
+
+                    if mode == 0:
                         conn.execute(
                             """
                             INSERT OR IGNORE INTO ledger_entries
@@ -243,11 +291,6 @@ class PaymentLedger:
                         )
                         created_ledger_rows += 1
                     elif mode == 1:
-                        # Captured and ready for settlement
-                        status = "captured"
-                        captured_cents = auth_cents
-                        refunded_cents = 0
-                        settled_cents = 0
                         conn.execute(
                             """
                             INSERT OR IGNORE INTO ledger_entries
@@ -255,19 +298,19 @@ class PaymentLedger:
                             VALUES (?, ?, 'authorize', ?, ?),
                                    (?, ?, 'capture', ?, ?)
                             """,
-                            (account_id, intent_id, auth_cents, currency, account_id, intent_id, captured_cents, currency),
+                            (
+                                account_id,
+                                intent_id,
+                                auth_cents,
+                                currency,
+                                account_id,
+                                intent_id,
+                                captured_cents,
+                                currency,
+                            ),
                         )
                         created_ledger_rows += 2
                     elif mode == 2:
-                        # Partially refunded after capture
-                        refund_cents = max(100, captured_cents := auth_cents // 3)
-                        status = "partially_refunded"
-                        refunded_cents = refund_cents
-                        settled_cents = 0
-                        conn.execute(
-                            "UPDATE accounts SET available_cents = available_cents + ? WHERE account_id = ?",
-                            (refund_cents, account_id),
-                        )
                         conn.execute(
                             """
                             INSERT OR IGNORE INTO ledger_entries
@@ -293,15 +336,6 @@ class PaymentLedger:
                         )
                         created_ledger_rows += 3
                     else:
-                        # Settled historical transaction
-                        status = "settled"
-                        captured_cents = auth_cents
-                        refunded_cents = 0
-                        settled_cents = auth_cents
-                        conn.execute(
-                            "UPDATE accounts SET settled_cents = settled_cents + ? WHERE account_id = ?",
-                            (settled_cents, account_id),
-                        )
                         conn.execute(
                             """
                             INSERT OR IGNORE INTO ledger_entries
@@ -326,27 +360,6 @@ class PaymentLedger:
                             ),
                         )
                         created_ledger_rows += 3
-
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO payment_intents
-                            (intent_id, account_id, idempotency_key, currency, authorized_cents,
-                             captured_cents, refunded_cents, settled_cents, status)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            intent_id,
-                            account_id,
-                            idempotency_key,
-                            currency,
-                            auth_cents,
-                            captured_cents,
-                            refunded_cents,
-                            settled_cents,
-                            status,
-                        ),
-                    )
-                    created_intents += 1
 
             conn.commit()
 

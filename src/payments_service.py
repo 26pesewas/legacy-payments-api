@@ -301,4 +301,4 @@ class PaymentsService:
             "settled_intents": settled_count,
             "total_settled": Decimal(total_settled_cents) / Decimal(100),
         }
-    
+PaymentService = PaymentsService

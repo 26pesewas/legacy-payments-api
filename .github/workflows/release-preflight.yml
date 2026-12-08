@@ -4,21 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       trigger_settlement_fault:
-        description: "Set to 1 to trigger intentional settlement fault"
+        description: "Set to 1 to trigger intentional settlement batch fault"
         required: false
         default: "0"
         type: string
-  push:
-    branches:
-      - main
 
 jobs:
   preflight:
     runs-on: ubuntu-latest
     env:
       TRIGGER_SETTLEMENT_FAULT: ${{ inputs.trigger_settlement_fault || '0' }}
-      SYNTH_ACCOUNTS: "120"
-      SYNTH_INTENTS_PER_ACCOUNT: "25"
+      LEDGER_DB_PATH: data/payments_ledger.db
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

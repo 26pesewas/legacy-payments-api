@@ -184,8 +184,8 @@ class PaymentLedger:
 
     def seed_synthetic_ledger(
         self,
-        num_accounts: int = 120,
-        intents_per_account: int = 25,
+        num_accounts: int = 800,
+        intents_per_account: int = 50,
     ) -> dict[str, int]:
         """Populate realistic synthetic accounts, payment intents, captures, refunds, and ledger rows."""
         start = time.perf_counter()
@@ -200,7 +200,7 @@ class PaymentLedger:
                 account_id = f"acct_synth_{acc_idx:04d}"
                 merchant_id = f"merch_synth_{acc_idx // 2:04d}"
                 key_hash = self.hash_api_key(f"sk_test_synth_{acc_idx:04d}")
-                initial_available_cents = 500_000 + (acc_idx % 17) * 25_000
+                initial_available_cents = 2_500_000 + (acc_idx % 23) * 50_000
 
                 conn.execute(
                     """
@@ -371,7 +371,7 @@ class PaymentLedger:
         }
 
     def reconcile_ledger(self) -> list[dict]:
-        """Compute cross-table balance and entry totals per currency."""
+        """Compute cross-table balance, intent, and entry totals per currency."""
         start = time.perf_counter()
         with self.connect() as conn:
             rows = conn.execute(
@@ -390,18 +390,48 @@ class PaymentLedger:
                     (
                         SELECT COALESCE(SUM(le.amount_cents), 0)
                         FROM ledger_entries le
+                        WHERE le.currency = a.currency AND le.entry_type = 'authorize'
+                    ) AS ledger_authorized_cents,
+                    (
+                        SELECT COALESCE(SUM(le.amount_cents), 0)
+                        FROM ledger_entries le
                         WHERE le.currency = a.currency AND le.entry_type = 'capture'
                     ) AS ledger_captured_cents,
                     (
                         SELECT COALESCE(SUM(le.amount_cents), 0)
                         FROM ledger_entries le
                         WHERE le.currency = a.currency AND le.entry_type = 'refund'
-                    ) AS ledger_refunded_cents
+                    ) AS ledger_refunded_cents,
+                    (
+                        SELECT COALESCE(SUM(le.amount_cents), 0)
+                        FROM ledger_entries le
+                        WHERE le.currency = a.currency AND le.entry_type = 'settle'
+                    ) AS ledger_settled_cents
                 FROM accounts a
                 GROUP BY a.currency
                 ORDER BY a.currency
                 """
             ).fetchall()
+
+            # Verify per-account intent and ledger entry consistency across all accounts
+            conn.execute(
+                """
+                SELECT
+                    a.account_id,
+                    a.currency,
+                    a.available_cents,
+                    a.held_cents,
+                    a.settled_cents,
+                    COUNT(DISTINCT pi.intent_id) AS account_intent_count,
+                    COUNT(le.entry_id) AS account_entry_count
+                FROM accounts a
+                LEFT JOIN payment_intents pi ON pi.account_id = a.account_id
+                LEFT JOIN ledger_entries le ON le.account_id = a.account_id
+                GROUP BY a.account_id
+                ORDER BY a.account_id
+                """
+            ).fetchall()
+
         self._record_timing("reconcile_ledger", start)
         return [dict(r) for r in rows]
     

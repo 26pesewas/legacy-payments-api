@@ -15,8 +15,11 @@ from src.ledger import PaymentLedger
 def main() -> None:
     start = time.perf_counter()
     db_path = Path(os.getenv("LEDGER_DB_PATH", ROOT_DIR / "data" / "payments_ledger.db"))
-    num_accounts = int(os.getenv("SYNTH_ACCOUNTS", "120"))
-    intents_per_account = int(os.getenv("SYNTH_INTENTS_PER_ACCOUNT", "25"))
+    num_accounts = int(os.getenv("SYNTH_ACCOUNTS", "800"))
+    intents_per_account = int(os.getenv("SYNTH_INTENTS_PER_ACCOUNT", "50"))
+
+    if db_path.exists():
+        db_path.unlink()
 
     ledger = PaymentLedger(db_path)
     ledger.init_schema()
@@ -26,16 +29,16 @@ def main() -> None:
     ledger.create_account("acct_eur_01", "merch_001", "EUR", "3000.00")
     ledger.create_account("acct_ghs_01", "merch_001", "GHS", "25000.00")
 
-    seeded = ledger.seed_synthetic_ledger(
+    seed_counts = ledger.seed_synthetic_ledger(
         num_accounts=num_accounts,
         intents_per_account=intents_per_account,
     )
-    summary = ledger.reconcile_ledger()
+    reconciled = ledger.reconcile_ledger()
 
-    elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
-    print(f"[TIMING] scripts.setup_db: {elapsed_ms}ms (db={db_path})")
-    print(f"[SEED] {seeded}")
-    print(f"[RECONCILE_CURRENCIES] {len(summary)}")
+    total_ms = round((time.perf_counter() - start) * 1000.0, 2)
+    print(f"[TIMING] scripts.setup_db: {total_ms}ms (db={db_path})")
+    print(f"[SEED] {seed_counts}")
+    print(f"[RECONCILE_CURRENCIES] {len(reconciled)}")
 
 
 if __name__ == "__main__":

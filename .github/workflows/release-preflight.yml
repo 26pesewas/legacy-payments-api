@@ -1,4 +1,4 @@
-name: Release Preflight (Baseline)
+name: Release Preflight (Candidate A)
 
 on:
   workflow_dispatch:
@@ -33,9 +33,6 @@ jobs:
         run: |
           pytest -v tests/test_auth_and_validation.py tests/test_charges_and_refunds.py
 
-      - name: Re-run environment and DB setup before group 2
-        run: |
-          ./scripts/setup_env.sh
 
       - name: Run Test Group 2 (Settlement & Webhooks)
         run: |
